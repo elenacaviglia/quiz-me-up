@@ -3,7 +3,8 @@ import { DurableObject } from 'cloudflare:workers';
 import { Game } from './engine.js';
 
 const LETTERS = 'ABCDEFGHJKLMNPQRSTUVWXYZ';          // no I or O, they look like 1 and 0
-const IDLE_MS = 6 * 60 * 60 * 1000;                  // an empty room is erased after 6 hours
+const DAY = 24 * 60 * 60 * 1000;
+const KEEP_UNFINISHED = 30 * DAY, KEEP_OTHER = 2 * DAY; // how long a room stays after the last visit
 
 export default {
   async fetch(request, env) {
@@ -36,6 +37,7 @@ export class Room extends DurableObject {
     ctx.blockConcurrencyWhile(async () => {
       const saved = await ctx.storage.get(['game', 'quiz']);
       if (!saved.has('game')) return;
+      this.touched = saved.get('game').touched ?? Date.now();
       this.game = new Game({ ...saved.get('game'), quiz: saved.get('quiz') ?? null });
       this.savedQuiz = this.game.s.quiz;
       const here = new Set(ctx.getWebSockets().map(ws => ws.deserializeAttachment()));
@@ -75,9 +77,13 @@ export class Room extends DurableObject {
     } else {
       if (!token) return;
       const error = this.game.handle(token, m, now);
-      if (error) { ws.send(JSON.stringify({ t: 'error', error })); return; }
+      if (error) { ws.send(JSON.stringify({ t: 'error', n: m.n, error })); return; }
     }
-    await this.changed();
+    this.broadcast();
+    // Every command is confirmed by its number, so a phone knows when to send one again.
+    if (m.n) ws.send(JSON.stringify({ t: 'ok', n: m.n }));
+    this.schedule();
+    await this.save();
   }
 
   async webSocketClose(ws) {
@@ -123,15 +129,20 @@ export class Room extends DurableObject {
       this.savedQuiz = quiz;
       if (quiz) this.ctx.storage.put('quiz', quiz); else this.ctx.storage.delete('quiz');
     }
-    this.ctx.storage.put('game', rest);
-    // The alarm is a safety net if the room restarts while a timer is running, and the clean-up.
     const now = Date.now(), at = this.game.wakeAt(now);
-    await this.ctx.storage.setAlarm(at ? at + 2000 : now + IDLE_MS);
+    this.touched = now;
+    this.ctx.storage.put('game', { ...rest, touched: now });
+    // The alarm is a safety net if the room restarts while a timer is running, and the clean-up.
+    await this.ctx.storage.setAlarm(at ? at + 2000 : now + this.keep);
   }
+
+  get keep() { return this.game.running ? KEEP_UNFINISHED : KEEP_OTHER; }
 
   async alarm() {
     if (!this.game) return;
-    if (this.game.wakeAt(Date.now()) || this.ctx.getWebSockets().length) return this.wake();
+    if (this.ctx.getWebSockets().length || this.game.timed && !this.game.s.paused) return this.wake();
+    const eraseAt = this.touched + this.keep;
+    if (Date.now() < eraseAt) return this.ctx.storage.setAlarm(eraseAt);
     this.game = null;
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();

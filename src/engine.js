@@ -7,14 +7,18 @@ export const CHOICE_MS = 20_000;      // time to choose whether to play a round
 export const READY_MS = 3_000;        // "get ready" before each question
 export const GRACE_MS = 400;          // lets an answer sent at the last instant arrive
 export const DROP_MS = 5_000;         // a phone that drops off is waited for this long
-export const HOST_GONE_MS = 30_000;   // then someone else gets the host's buttons
-export const MAX_PLAYERS = 50;
+export const AWAY_MS = 10_000;        // host, or most players, gone this long: the quiz pauses itself
+export const TAKEOVER_MS = 60_000;    // after this the others are offered the host's buttons
+export const MAX_PLAYERS = 90;        // one per animal
 export const MAX_QUESTIONS = 300;
 
 export const ANIMALS = ('mallard giraffe lion leopard tiger elephant zebra rhino hippo camel ' +
   'kangaroo koala panda bear polarbear sloth otter raccoon fox wolf dog cat rabbit mouse hedgehog ' +
   'beaver cow pig llama deer moose horse monkey gorilla bat eagle owl parrot flamingo peacock swan ' +
-  'penguin rooster frog crocodile turtle whale dolphin shark octopus').split(' ');
+  'penguin rooster frog crocodile turtle whale dolphin shark octopus ' +
+  'hamster skunk badger bison ox buffalo boar ram sheep goat donkey orangutan squirrel rat poodle turkey ' +
+  'chick goose dodo lizard snake trex brontosaurus mammoth seal lobster crab shrimp squid tropicalfish ' +
+  'pufferfish jellyfish snail butterfly caterpillar ant bee ladybug beetle cricket').split(' ');
 
 const POINTS = 10, FAST = 5, HALF = 2;
 
@@ -47,18 +51,25 @@ export function cleanQuiz(m) {
 }
 
 export class Game {
-  constructor(state) { this.s = state; }
+  constructor(state) {
+    // paused: null or {at, why}. leadIn: end of the short countdown after a pause in mid-question.
+    // here: players the room counts on; if most of them vanish, the quiz pauses itself.
+    this.s = { paused: null, leadIn: null, here: state.players.map(p => p.id), ...state };
+    if (this.s.frozenAt != null) this.s.paused = { at: this.s.frozenAt, why: 'away' };   // rooms saved by the first version
+    delete this.s.frozenAt;
+  }
 
   static create(hostToken) {
     return new Game({
       host: hostToken, phase: 'lobby', nextId: 1, players: [], quiz: null,
       settings: { secs: 30, bonus: true, mode: 'all' },
-      i: 0, part: [], choices: {}, answers: {}, openedAt: 0, endsAt: 0, skipped: null, log: [], frozenAt: null,
+      i: 0, part: [], choices: {}, answers: {}, openedAt: 0, endsAt: 0, skipped: null, log: [],
     });
   }
 
   player(token) { return this.s.players.find(p => p.token === token); }
   get running() { return this.s.phase !== 'lobby' && this.s.phase !== 'final'; }
+  get timed() { return this.running && this.s.phase !== 'reveal'; }
 
   /* ---- what players send ---- */
 
@@ -75,10 +86,36 @@ export class Game {
         if (others.some(p => p.animal === m.animal)) return 'animalTaken';
         if (me) { if (s.phase === 'lobby') Object.assign(me, { name, animal: m.animal }); return; }
         if (s.players.length >= MAX_PLAYERS) return 'full';
-        s.players.push({ id: s.nextId++, token, name, animal: m.animal, online: true, goneAt: 0 });
-        this.#thaw(now);
+        s.players.push({ id: s.nextId, token, name, animal: m.animal, online: true, goneAt: 0 });
+        s.here.push(s.nextId++);
         return;
       }
+      case 'reclaim': {
+        // Someone back on another phone or browser takes up their own place again.
+        const p = s.players.find(x => x.id === m.id);
+        if (me || !p) return;
+        if (p.online) return 'back';
+        if (s.host === p.token) s.host = token;
+        p.token = token;
+        this.setOnline(token, true, now);
+        return;
+      }
+      case 'handover': {
+        const p = s.players.find(x => x.id === m.id);
+        if (host && p) s.host = p.token;
+        return;
+      }
+      case 'takeover': {
+        const h = this.player(s.host);
+        if (me && (!h || (!h.online && now - h.goneAt >= TAKEOVER_MS))) s.host = token;
+        return;
+      }
+      case 'pause':
+        if (host && this.running && !s.paused) this.#pause(Math.max(now, s.leadIn ?? 0), 'host');
+        return;
+      case 'resume':
+        if (host && s.paused) this.#resume(now);
+        return;
       case 'settings':
         if (!host || s.phase !== 'lobby') return;
         if (SECONDS.includes(m.secs)) s.settings.secs = m.secs;
@@ -97,25 +134,25 @@ export class Game {
         return;
       case 'start':
         if (!host || s.phase !== 'lobby' || !s.quiz || !me) return;
-        s.i = 0; s.log = []; s.skipped = null;
+        s.i = 0; s.log = []; s.skipped = null; s.here = s.players.filter(p => p.online).map(p => p.id);
         this.#beginAt(now);
         return;
       case 'choose':
-        if (s.phase === 'choice' && me && typeof m.in === 'boolean') { s.choices[me.id] = m.in; this.tick(now); }
+        if (s.phase === 'choice' && !s.paused && (m.i ?? s.i) === s.i && me && typeof m.in === 'boolean') { s.choices[me.id] = m.in; this.tick(now); }
         return;
       case 'answer': {
         // The time that counts is the one on the room's clock, from the moment the question opened.
-        if (s.phase !== 'question' || m.i !== s.i || !me || !s.part.includes(me.id) || s.answers[me.id]) return;
+        if (s.phase !== 'question' || s.paused || now < (s.leadIn ?? 0) || m.i !== s.i || !me || !s.part.includes(me.id) || s.answers[me.id]) return;
         if (![0, 1, 2, 3].includes(m.c) || !s.quiz.qs[s.i].o[m.c] || now > s.endsAt + GRACE_MS) return;
         s.answers[me.id] = { c: m.c, ms: Math.max(0, Math.min(now - s.openedAt, s.settings.secs * 1000)) };
         this.tick(now);
         return;
       }
       case 'next':
-        if (host && s.phase === 'reveal' && m.i === s.i) { s.i++; this.#beginAt(now); }
+        if (host && s.phase === 'reveal' && !s.paused && m.i === s.i) { s.i++; this.#beginAt(now); }
         return;
       case 'end':
-        if (host && this.running) s.phase = 'final';
+        if (host && this.running) Object.assign(s, { phase: 'final', paused: null, leadIn: null });
         return;
       case 'again':
         if (host && s.phase === 'final') Object.assign(s, { phase: 'lobby', quiz: null, log: [], i: 0, skipped: null });
@@ -125,18 +162,39 @@ export class Game {
 
   setOnline(token, online, now) {
     const s = this.s, p = this.player(token);
-    if (p && p.online !== online) { p.online = online; if (!online) p.goneAt = now; }
     if (!p) return;
-    // If every phone drops at once (the wi-fi restarts, say) the clock stops until one is back.
-    if (!s.players.some(x => x.online)) s.frozenAt ??= now;
-    else this.#thaw(now);
+    if (online && !p.online) {
+      // First one back after everybody left: the others' absence counts from now, not from before the break.
+      if (!s.players.some(x => x.online)) for (const x of s.players) x.goneAt = now;
+      if (!s.here.includes(p.id)) s.here.push(p.id);
+    }
+    if (!online && p.online) p.goneAt = now;
+    p.online = online;
   }
 
-  #thaw(now) {
-    const s = this.s;
-    if (s.frozenAt == null) return;
-    const d = now - s.frozenAt;
-    s.openedAt += d; s.endsAt += d; s.frozenAt = null;
+  /* ---- pausing ---- */
+
+  // Have the host, or more than half of the players, been gone for `ms`?
+  #scattered(now, ms) {
+    const s = this.s, gone = p => !p.online && now - p.goneAt >= ms;
+    const h = this.player(s.host), crowd = s.players.filter(p => s.here.includes(p.id));
+    return (h && gone(h)) || crowd.filter(gone).length * 2 > crowd.length;
+  }
+
+  #pause(at, why) { Object.assign(this.s, { paused: { at, why }, leadIn: null }); }
+
+  #resume(now) {
+    const s = this.s, at = s.paused.at;
+    s.paused = null;
+    s.here = s.players.filter(p => p.online).map(p => p.id);
+    if (s.phase === 'ready') s.endsAt = now + READY_MS;
+    if (s.phase === 'choice') s.endsAt = Math.max(s.endsAt + now - at, now + 5000);
+    if (s.phase === 'question') {
+      // The question comes back after a short countdown, with the time that was left.
+      s.leadIn = now + READY_MS;
+      s.openedAt += s.leadIn - at;
+      s.endsAt = Math.max(s.endsAt + s.leadIn - at, s.leadIn + 5000);
+    }
   }
 
   /* ---- the clock ---- */
@@ -144,14 +202,15 @@ export class Game {
   // Moves the game on if time is up or if everyone has done their part.
   tick(now) {
     const s = this.s;
-    if (s.frozenAt != null) return;
-    if (this.running) {
+    if (s.paused || !this.timed) return;
+    if (this.#scattered(now, AWAY_MS)) {
       const h = this.player(s.host);
-      if (h && !h.online && now - h.goneAt >= HOST_GONE_MS) {
-        const next = s.players.find(p => p.online);
-        if (next) s.host = next.token;
-      }
+      this.#pause(Math.max(h && !h.online ? h.goneAt : now, s.leadIn ?? 0), 'away');
+      return;
     }
+    if (s.leadIn && now >= s.leadIn) s.leadIn = null;
+    // While the host or most players are out of reach, no time limit runs out on anybody.
+    if (now >= s.endsAt && this.#scattered(now, 0)) return;
     if (s.phase === 'choice' && (now >= s.endsAt || this.#allDone(s.players, s.choices, now))) {
       s.part = s.players.filter(p => s.choices[p.id] === true).map(p => p.id);
       if (s.part.length) this.#ready(now);
@@ -174,14 +233,10 @@ export class Game {
   // When tick() has to be called next, or null.
   wakeAt(now) {
     const s = this.s;
-    if (!this.running || s.frozenAt != null) return null;
-    const t = [];
-    if (s.phase === 'question') t.push(s.endsAt + GRACE_MS);
-    else if (s.phase !== 'reveal') t.push(s.endsAt);
-    for (const p of s.players) if (!p.online) {
-      t.push(p.goneAt + DROP_MS);
-      if (p.token === s.host) t.push(p.goneAt + HOST_GONE_MS);
-    }
+    if (!this.timed || s.paused) return null;
+    const t = [s.phase === 'question' ? s.endsAt + GRACE_MS : s.endsAt];
+    if (s.leadIn) t.push(s.leadIn);
+    for (const p of s.players) if (!p.online) t.push(p.goneAt + DROP_MS, p.goneAt + AWAY_MS);
     const future = t.filter(x => x > now);
     return future.length ? Math.min(...future) : null;
   }
@@ -206,6 +261,8 @@ export class Game {
   // In rounds mode a player's score is the average over the questions they took part in.
   standings() {
     const s = this.s, byAvg = s.settings.mode === 'groups';
+    const key = [byAvg, s.log.length, ...s.players.map(p => p.id)].join();   // the same for every phone in one broadcast
+    if (this.board?.key === key && this.board.log === s.log) return this.board.rows;
     const rows = s.players.map(p => {
       let total = 0, played = 0, right = 0;
       for (const r of s.log) if (r.part.includes(p.id)) {
@@ -218,6 +275,7 @@ export class Game {
     });
     rows.sort((a, b) => (b.value ?? -1) - (a.value ?? -1));
     rows.forEach((r, k) => { r.rank = k && rows[k - 1].value === r.value ? rows[k - 1].rank : k + 1; });
+    this.board = { key, log: s.log, rows };
     return rows;
   }
 
@@ -229,6 +287,7 @@ export class Game {
     const v = {
       t: 'view', now, phase: s.phase, settings: s.settings, me: id, host: s.host === token,
       hostId: this.player(s.host)?.id ?? null,
+      hostGoneAt: this.player(s.host)?.online === false ? this.player(s.host).goneAt : null,
       players: s.players.map(p => ({ id: p.id, name: p.name, animal: p.animal, online: p.online })),
       quiz: s.quiz && { name: s.quiz.name, count: s.quiz.qs.length },
     };
@@ -240,6 +299,9 @@ export class Game {
       v.group = { from: g + 1, to: Math.min(g + GROUP, s.quiz.qs.length) };
       v.endsAt = s.endsAt; v.part = s.part; v.in = isIn; v.skipped = s.skipped;
     }
+    // A pause hides the question from everyone; so does the countdown after it.
+    if (s.paused) return { ...v, phase: 'paused', why: s.paused.why };
+    if (s.leadIn && now < s.leadIn) return { ...v, phase: 'ready', endsAt: s.leadIn };
     if (s.phase === 'choice') { v.chosen = Object.keys(s.choices).map(Number); v.choice = s.choices[id] ?? null; }
     if (s.phase === 'question') v.answered = Object.keys(s.answers).map(Number);
     if (isIn && (s.phase === 'question' || s.phase === 'reveal')) {

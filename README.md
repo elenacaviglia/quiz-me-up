@@ -44,8 +44,25 @@ Questions run in the order of the first column, up to 300 per quiz. C and D can 
 - In "Play or sit out" mode, everyone has 20 seconds before each 5 questions. No choice means sitting out. If nobody plays,
   those questions are skipped. The final score is the average over the questions a player took part in; an unanswered one counts as 0.
 - Right answers are sent to phones only after a question closes, the host's included.
-- If the host is gone for 30 seconds during a game, another player gets the host's buttons.
-- A room holds up to 50 players, one per animal, and is erased after 6 hours without anyone in it.
+- A room holds up to 90 players, one per animal.
+
+## Pausing and coming back
+
+- The host has a Pause button during the game. A pause hides the question and stops the clock; on Resume the question comes
+  back after a 3-second countdown, with the time that was left.
+- If the host, or more than half of the players, are offline for 10 seconds during a timed step, the quiz pauses itself.
+  No time limit runs out while they are away.
+- To come back, open the same link, type the code, or tap "Go back to room" on the home page. On another phone or browser,
+  "Already in this quiz?" gives players their place and points back.
+- The host never changes by itself. The host can pass the role on with "Make someone else host". If the host has been away
+  for a minute, the others get a button to take over.
+
+## What happens to rooms
+
+- Every quiz gets a random four-letter code that no existing room is using.
+- An unfinished quiz is kept for 30 days after the last visit, any other room for 2 days. Then the questions, names and
+  scores are erased, and the code can be drawn again for a new, empty room.
+- "New quiz, same players" removes the old questions and scores from the room straight away.
 
 ## What is in here
 

@@ -1,18 +1,20 @@
 import { html, render, useState, useEffect, useRef } from './vendor/preact-htm.js';
 import { TEXT, ANIMALS } from './i18n.js';
 import { readQuiz, QuizFileError } from './quizfile.js';
+import './taps.js';
 
 /* ---------- what this phone remembers ---------- */
 
 const keep = {
   get(k) { try { return localStorage.getItem('qmu:' + k); } catch { return null; } },
   set(k, v) { try { localStorage.setItem('qmu:' + k, v); } catch { /* private browsing */ } },
+  drop(k) { try { localStorage.removeItem('qmu:' + k); } catch { /* private browsing */ } },
 };
 const newToken = () => [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, '0')).join('');
 
 const S = {
   lang: keep.get('lang') || (/^it\b/i.test(navigator.language) ? 'it' : 'en'),
-  code: null, link: null, up: false, view: null, error: null, offset: 0, pending: null, sentQuiz: null, busy: false,
+  code: null, link: null, up: false, view: null, error: null, offset: 0, busy: false, notice: null, name: keep.get('name') ?? '',
 };
 const set = patch => { Object.assign(S, patch); draw(); };
 
@@ -60,50 +62,109 @@ function openLine(code, token, on) {
     waiting = true; ws.send('ping');
   };
   const beat = setInterval(echo, 8000);
-  const awake = () => {
-    if (document.visibilityState !== 'visible' || over) return;
-    if (!ws) { tries = 0; dial(); return; }
-    echo(); setTimeout(() => { if (waiting) lost(); }, 2500);
+  // A screen that was off for a while comes back with a dead line that still looks open: start a new one straight away.
+  let hiddenAt = 0;
+  const fresh = () => { if (over) return; const old = ws; ws = null; try { old?.close(); } catch { /* already closed */ } tries = 0; dial(); };
+  const awake = e => {
+    if (over) return;
+    if (document.visibilityState !== 'visible') { hiddenAt = Date.now(); return; }
+    if (!ws || e?.type === 'online' || hiddenAt && Date.now() - hiddenAt > 3000) fresh(); else echo();
+    hiddenAt = 0;
   };
   document.addEventListener('visibilitychange', awake);
   addEventListener('online', awake);
   dial();
   return {
     send(m) { if (ws?.readyState === 1) { ws.send(JSON.stringify(m)); return true; } return false; },
+    fresh,
     close() { over = true; clearInterval(beat); clearTimeout(redial); document.removeEventListener('visibilitychange', awake); removeEventListener('online', awake); ws?.close(); },
   };
 }
 
+/* ---------- what this phone has asked for and the room has not confirmed yet ---------- */
+
+// Every tap goes in here first and leaves only when the room confirms it. If the line is down or
+// dead, the tap is sent again on the next one. A tap that arrives twice does no harm.
+const outbox = new Map();
+let count = 0;
+
+function send(m) {
+  S.error = null;
+  const n = ++count;
+  outbox.set(n, { m: { ...m, n }, born: Date.now(), sent: 0, again: 0 });
+  flush();
+  draw();
+}
+function flush() {
+  for (const x of outbox.values()) if (!x.sent && S.link?.send(x.m)) x.sent = Date.now();
+}
+setInterval(() => {
+  if (!outbox.size) return;
+  const now = Date.now();
+  for (const [n, x] of outbox) {
+    if (now - x.born > (x.m.t === 'quiz' ? 90000 : 25000)) { outbox.delete(n); set({ error: 'err_lost' }); }
+    else if (x.sent && now - x.sent > (x.m.t === 'quiz' ? 30000 : 1500 * 2 ** x.again)) { x.again++; for (const y of outbox.values()) y.sent = 0; S.link?.fresh?.(); return; }
+  }
+}, 500);
+const asked = type => { let last = null; for (const { m } of outbox.values()) if (m.t === type) last = m; return last; };
+
+// The room's latest view, with this phone's unconfirmed taps already showing.
+function current() {
+  const v = S.view;
+  if (!v || !outbox.size) return v;
+  const w = { ...v, settings: { ...v.settings } };
+  for (const { m } of outbox.values()) {
+    if (m.t === 'settings') for (const k of ['secs', 'bonus', 'mode']) if (m[k] !== undefined) w.settings[k] = m[k];
+    if (m.t === 'choose' && v.phase === 'choice' && m.i === v.i) w.choice = m.in;
+  }
+  return w;
+}
+
 function enter(code, token) {
   S.link?.close();
+  outbox.clear();
   keep.set('room:' + code, token);
   if (!window.QMU_PREVIEW) history.replaceState(null, '', '?r=' + code);
-  Object.assign(S, { code, view: null, error: null, pending: null, sentQuiz: null, busy: false, up: false, offset: -Infinity });
+  Object.assign(S, { code, view: null, error: null, busy: false, up: false, offset: -Infinity, notice: null });
   const on = {
-    up(up) { if (up) S.offset = -Infinity; set({ up }); },
+    up(up) {
+      for (const x of outbox.values()) x.sent = 0;
+      if (up) { S.offset = -Infinity; S.link && flush(); }
+      set({ up });
+    },
     message(m) {
-      if (m.t === 'gone') { leave(); set({ error: 'errGone' }); return; }
-      if (m.t === 'error') { set({ error: 'err_' + m.error, busy: false }); return; }
+      if (m.t === 'gone') { forget(code); leave(); set({ error: 'errGone' }); return; }
+      if (m.t === 'ok') { outbox.delete(m.n); draw(); return; }
+      if (m.t === 'error') { outbox.delete(m.n); set({ error: 'err_' + m.error }); return; }
       if (m.t !== 'view') return;
       // The room's clock minus this phone's clock; the least delayed message gives the best value.
       S.offset = Math.max(S.offset, m.now - Date.now());
-      const p = S.pending;
-      if (p && (m.phase !== 'question' || m.i !== p.i || m.mine)) S.pending = null;
-      else if (p && !p.sent) p.sent = S.link?.send({ t: 'answer', ...p });
       const old = S.view;
       if (old && (old.phase !== m.phase || old.i !== m.i)) scrollTo(0, 0);
-      set({ view: m, busy: false, error: m.me && !old?.me ? null : S.error });
-      if (m.me) stayAwake();
+      S.view = m;
+      if (old?.me && m.me && old.hostId !== m.hostId && m.hostId) notify(m.host ? t('nowHost') : t('otherHost', { name: nameOf(m.hostId) }));
+      if (m.me) {
+        if (!old?.me) S.error = null;
+        stayAwake();
+        if (m.phase === 'final') forget(code); else keep.set('last', code);
+      }
+      draw();
     },
   };
   S.link = (window.QMU_PREVIEW ?? openLine)(code, token, on);
   draw();
 }
 
+const forget = code => { if (keep.get('last') === code) keep.drop('last'); };
+let noticeOff;
+function notify(text) { clearTimeout(noticeOff); S.notice = text; noticeOff = setTimeout(() => set({ notice: null }), 6000); }
+
 function leave() {
   S.link?.close();
+  outbox.clear();
   if (!window.QMU_PREVIEW) history.replaceState(null, '', location.pathname);
-  set({ link: null, code: null, view: null, up: false, error: null, busy: false });
+  scrollTo(0, 0);
+  set({ link: null, code: null, view: null, up: false, error: null, busy: false, notice: null });
 }
 
 async function hostRoom() {
@@ -117,7 +178,6 @@ async function hostRoom() {
   } catch { set({ busy: false, error: 'errServer' }); }
 }
 const joinRoom = code => enter(code, keep.get('room:' + code) || newToken());
-const send = m => { S.error = null; S.link?.send(m); draw(); };
 
 // Keeps the screen on during the game, where the browser allows it.
 let lock;
@@ -183,6 +243,7 @@ function Home() {
       <p class="tagline">${t('tagline')}</p>
       <${Problem} />
       <button class="main" id="host" onClick=${hostRoom} disabled=${S.busy}>${S.busy ? t('creating') : t('host')}</button>
+      ${!window.QMU_PREVIEW && /^[A-Z]{4}$/.test(keep.get('last') ?? '') && html`<button class="second wide" id="last-room" onClick=${() => joinRoom(keep.get('last'))}>${t('lastRoom', { code: keep.get('last') })}</button>`}
       ${!window.QMU_PREVIEW && html`<form class="joinform" onSubmit=${go}>
         <label for="code">${t('code')}</label>
         <input id="code" value=${code} maxlength="4" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="ABCD"
@@ -196,7 +257,7 @@ function Home() {
 /* ---------- name and animal ---------- */
 
 function Profile({ v }) {
-  const [name, setName] = useState(keep.get('name') ?? '');
+  const name = S.name, setName = name => set({ name }), joining = asked('join') || asked('reclaim');
   const taken = new Set(v.players.map(p => p.animal));
   const [animal, setAnimal] = useState(() => { const a = keep.get('animal'); return ANIMALS[a] && !taken.has(a) ? a : null; });
   const pick = taken.has(animal) ? null : animal, ok = name.trim() && pick;
@@ -207,18 +268,30 @@ function Profile({ v }) {
     keep.set('name', name.trim()); keep.set('animal', pick);
     send({ t: 'join', name, animal: pick });
   };
-  return html`<main class="page"><form class="profile" onSubmit=${go}>
+  return html`<main class="page"><button class="link back" type="button" id="to-home" onClick=${leave}><svg viewBox="0 0 12 12" width="14" height="14" aria-hidden="true"><path d="M8 1L3 6l5 5" /></svg>${t('toHome')}</button>
+    <${ComeBack} v=${v} /><form class="profile" onSubmit=${go}>
     <h1>${t('who')}</h1>
     <label for="name">${t('name')}</label>
-    <input id="name" value=${name} maxlength="20" autocomplete="nickname" enterkeyhint="done" onInput=${e => { setName(e.target.value); if (S.error) set({ error: null }); }} />
+    <input id="name" value=${name} maxlength="20" autocomplete="nickname" enterkeyhint="done" onInput=${e => { S.error = null; setName(e.target.value); }} />
     <fieldset><legend>${t('animal')}</legend><div class="zoo">
       ${Object.keys(ANIMALS).map(a => html`<label class=${(a === pick ? 'on ' : '') + (taken.has(a) ? 'taken' : '')}>
         <input type="radio" name="animal" id=${'animal-' + a} checked=${a === pick} disabled=${taken.has(a)} onChange=${() => { setAnimal(a); if (S.error) set({ error: null }); }} />
         <${Animal} a=${a} size="52" /><span>${taken.has(a) ? t('taken') : animalName(a)}</span></label>`)}
     </div></fieldset>
-    <div class="bar"><${Problem} /><button class=${'main' + (ok ? '' : ' dim')} id="join">${pick && html`<${Animal} a=${pick} size="32" />`}${pick ? t('joinAs', { animal: animalName(pick) }) : t('pickFirst')}</button></div>
+    <div class="bar"><${Problem} /><button class=${'main' + (ok ? '' : ' dim') + (joining ? ' sending' : '')} id="join">${pick && html`<${Animal} a=${pick} size="32" />`}${pick ? t('joinAs', { animal: animalName(pick) }) : t('pickFirst')}</button></div>
   </form></main>`;
 }
+
+// For someone who was already playing and opens the room on another phone or browser.
+function ComeBack({ v }) {
+  const [who, setWho] = useState(null), away = v.players.filter(p => !p.online), p = away.find(x => x.id === who);
+  if (!away.length) return null;
+  return html`<section class="card comeback"><h2>${t('comeBack')}</h2>${p ? html`<p>${t('comeAsk', { name: p.name })}</p><p class="row">
+      <button class="second" type="button" id="reclaim-yes" onClick=${() => { setWho(null); send({ t: 'reclaim', id: p.id }); }}>${t('comeYes')}</button><button class="second" type="button" onClick=${() => setWho(null)}>${t('cancel')}</button></p>`
+    : html`<p>${t('comeBackSub')}</p><${People} list=${away} onPick=${setWho} />`}</section>`;
+}
+
+const People = ({ list, onPick }) => html`<div class="people-pick">${list.map(p => html`<button type="button" class="second" key=${p.id} id=${'person-' + p.id} onClick=${() => onPick(p.id)}><${Animal} a=${p.animal} size="32" />${p.name}</button>`)}</div>`;
 
 /* ---------- lobby ---------- */
 
@@ -236,8 +309,8 @@ function Invite() {
   return html`<section class="card invite">
     <div><h2>${t('code')}</h2><p class="code" id="room-code">${S.code}</p>
     ${window.QMU_PREVIEW ? html`<p>${t('noLink')}</p>` : html`<p>${t('scan')}</p><p class="url">${link.replace(/^https?:\/\//, '')}</p>
-      <p class="row"><button class="second" type="button" onClick=${copy}>${copied ? t('copied') : t('copy')}</button>
-      ${navigator.share && html`<button class="second" type="button" onClick=${share}>${t('share')}</button>`}</p>`}</div>
+      <p class="row"><button class="second" type="button" data-native onClick=${copy}>${copied ? t('copied') : t('copy')}</button>
+      ${navigator.share && html`<button class="second" type="button" data-native onClick=${share}>${t('share')}</button>`}</p>`}</div>
     ${!window.QMU_PREVIEW && html`<div class="qr" ref=${box} role="img" aria-label="QR"></div>`}
   </section>`;
 }
@@ -287,6 +360,7 @@ function Lobby({ v }) {
     ${players}
     <section class="card rules"><ul class="plain"><li>${t('sumSecs', { n: st.secs })}</li><li>${t('sumPts')}</li><li>${st.bonus ? t('speedOn') : t('speedOff')}</li>
       <li>${st.mode === 'groups' ? t('groupsSub') : t('allSub')}</li></ul></section>
+    <${TakeOver} v=${v} />
     <button class="link" type="button" onClick=${leave}>${t('leave')}</button></main>`;
   return html`<main class="page lobby">
     <${Invite} /><${QuizPicker} v=${v} />
@@ -297,7 +371,7 @@ function Lobby({ v }) {
       <h3>${t('mode')}</h3><${Pick} id="mode" label=${t('mode')} value=${st.mode} options=${[['all', t('all'), t('allSub')], ['groups', t('groups'), t('groupsSub')]]} onPick=${m => change({ mode: m })} />
     </section>
     ${players}
-    <div class="bar"><${Problem} /><button class="main" id="start" disabled=${!v.quiz} onClick=${() => send({ t: 'start' })}>${v.quiz ? t('start') : t('needFile')}</button></div>
+    <div class="bar"><${Problem} /><button class=${'main' + (asked('start') ? ' sending' : '')} id="start" disabled=${!v.quiz} onClick=${() => send({ t: 'start' })}>${v.quiz ? t('start') : t('needFile')}</button></div>
   </main>`;
 }
 
@@ -309,8 +383,8 @@ function Choice({ v }) {
     <${Clock} total=${20000} /><${Skipped} v=${v} />
     <p class="over">${range(v.group, 'from', 'from1')}</p><h1>${t('areYouIn')}</h1>
     <p class="lead">${t(n === 1 ? 'choiceInfo1' : 'choiceInfo', { n })}</p>
-    <div class="two"><button id="play" class=${'main' + (v.choice === false ? ' dim' : '')} aria-pressed=${v.choice === true} onClick=${() => send({ t: 'choose', in: true })}>${t('play')}</button>
-      <button id="sit" class=${'second' + (v.choice === true ? ' dim' : '')} aria-pressed=${v.choice === false} onClick=${() => send({ t: 'choose', in: false })}>${t('sit')}</button></div>
+    <div class="two"><button id="play" class=${'main' + (v.choice === false ? ' dim' : '')} aria-pressed=${v.choice === true} onClick=${() => send({ t: 'choose', i: v.i, in: true })}>${t('play')}</button>
+      <button id="sit" class=${'second' + (v.choice === true ? ' dim' : '')} aria-pressed=${v.choice === false} onClick=${() => send({ t: 'choose', i: v.i, in: false })}>${t('sit')}</button></div>
     <p role="status">${v.choice == null ? t('choiceLate') : (v.choice ? t('youIn') : t('youOut')) + ' ' + waiting(left)}</p>
     <${Heads} v=${v} ids=${v.chosen} />
   </main>`;
@@ -325,13 +399,8 @@ function Ready({ v }) {
 }
 
 function Question({ v }) {
-  const picked = v.mine?.c ?? (S.pending?.i === v.i ? S.pending.c : null);
-  const answer = c => {
-    if (picked != null) return;
-    const p = { i: v.i, c };
-    p.sent = S.link.send({ t: 'answer', ...p });
-    set({ pending: p });
-  };
+  const mine = asked('answer'), picked = v.mine?.c ?? (mine?.i === v.i ? mine.c : null);
+  const answer = c => { if (picked == null) send({ t: 'answer', i: v.i, c }); };
   const left = v.players.filter(p => p.online && v.part.includes(p.id) && !v.answered.includes(p.id)).length;
   return html`<main class="page ask"><${Clock} total=${v.settings.secs * 1000} />
     <p class="over">${t('qOf', { n: v.i + 1, total: v.quiz.count })}</p>
@@ -356,9 +425,9 @@ function Board({ v }) {
 }
 
 function HostBar({ v }) {
-  if (!v.host) return html`<p class="waitnext" role="status">${t('waitNext', { name: nameOf(v.hostId) })}</p>`;
+  if (!v.host) return html`<p class="waitnext" role="status">${t('waitNext', { name: nameOf(v.hostId) })}</p><${TakeOver} v=${v} />`;
   const last = v.i + 1 >= v.quiz.count, round = v.settings.mode === 'groups' && v.i + 1 === v.group.to;
-  return html`<div class="bar"><button class="main" id="next" onClick=${() => send({ t: 'next', i: v.i })}>${last ? t('finish') : round ? t('nextRound') : t('next')}</button></div>`;
+  return html`<div class="bar"><button class=${'main' + (asked('next') ? ' sending' : '')} id="next" onClick=${() => send({ t: 'next', i: v.i })}>${last ? t('finish') : round ? t('nextRound') : t('next')}</button></div>`;
 }
 
 function Reveal({ v }) {
@@ -379,10 +448,35 @@ function Aside({ v }) {
     <${Board} v=${v} />${v.phase === 'reveal' && html`<${HostBar} v=${v} />`}</main>`;
 }
 
-function EndQuiz() {
-  const [ask, setAsk] = useState(false);
-  return html`<div class="endquiz">${ask ? html`<p>${t('endAsk')}</p><p class="row"><button class="second" id="end-yes" onClick=${() => send({ t: 'end' })}>${t('endYes')}</button>
-    <button class="second" onClick=${() => setAsk(false)}>${t('endNo')}</button></p>` : html`<button class="link" id="end" onClick=${() => setAsk(true)}>${t('end')}</button>`}</div>`;
+function Paused({ v }) {
+  const here = v.players.filter(p => p.online);
+  return html`<main class="page paused"><h1>${t('paused')}</h1>
+    ${v.why === 'away' && html`<p class="lead">${t('awayPause')}</p>`}<p class="lead">${t('saved', { code: S.code })}</p>
+    <section class="card"><h2>${t('here', { n: here.length, total: v.players.length })}</h2><ul class="crowd">${v.players.map(p => html`<li key=${p.id} class=${p.online ? '' : 'gone'}><${Animal} a=${p.animal} size="48" /><b>${p.name}</b>
+      <small>${!p.online ? t('away') : p.id === v.hostId ? t('isHost') : p.id === v.me ? t('you') : ''}</small></li>`)}</ul></section>
+    <${Board} v=${v} />
+    ${v.host ? html`<div class="bar"><${Problem} /><button class=${'main' + (asked('resume') ? ' sending' : '')} id="resume" onClick=${() => send({ t: 'resume' })}>${t('resume')}</button></div>`
+      : html`<p class="waitnext" role="status">${t('waitResume', { name: nameOf(v.hostId) })}</p><${TakeOver} v=${v} />`}</main>`;
+}
+
+// If the host has been away for a minute, the others may take over. Nothing happens by itself.
+function TakeOver({ v }) {
+  const [, again] = useState(0);
+  useEffect(() => { const id = setInterval(() => again(x => x + 1), 1000); return () => clearInterval(id); }, []);
+  if (v.host || v.me == null || !v.hostGoneAt || Date.now() + S.offset - v.hostGoneAt < 60500) return null;
+  return html`<section class="card"><p>${t('hostAway', { name: nameOf(v.hostId) })}</p><p><button class="second" type="button" id="takeover" onClick=${() => send({ t: 'takeover' })}>${t('takeover')}</button></p></section>`;
+}
+
+function HostTools({ v, playing }) {
+  const [open, setOpen] = useState(null), [who, setWho] = useState(null);
+  const others = v.players.filter(p => p.online && p.id !== v.me), p = others.find(x => x.id === who);
+  const close = () => { setOpen(null); setWho(null); };
+  return html`<div class="hosttools">${open === 'host' ? html`<section class="card"><h2>${p ? t('handAsk', { name: p.name }) : t('whoHosts')}</h2>
+      ${p ? '' : others.length ? html`<${People} list=${others} onPick=${setWho} />` : html`<p>${t('nobodyElse')}</p>`}
+      <p class="row">${p && html`<button class="second" id="hand-yes" onClick=${() => { close(); send({ t: 'handover', id: p.id }); }}>${t('handYes')}</button>`}<button class="second" onClick=${close}>${t('cancel')}</button></p></section>`
+    : open === 'end' ? html`<section class="card"><h2>${t('endAsk')}</h2><p class="row"><button class="second" id="end-yes" onClick=${() => { close(); send({ t: 'end' }); }}>${t('endYes')}</button>
+      <button class="second" onClick=${close}>${t('endNo')}</button></p></section>`
+    : html`<p class="row"><button class="link" id="change-host" onClick=${() => setOpen('host')}>${t('changeHost')}</button>${playing && html`<button class="link" id="end" onClick=${() => setOpen('end')}>${t('end')}</button>`}</p>`}</div>`;
 }
 
 /* ---------- results ---------- */
@@ -402,19 +496,19 @@ function Final({ v }) {
     <section class="card review"><h2>${t('review')}</h2>${v.review?.length ? html`<ol>${v.review.map(q => html`<li key=${q.n}><span class="rank">${q.n}</span><span class="who"><b>${q.q}</b>
       <small>${t('correct')}: ${q.right}</small>${!q.mine ? html`<small>${t('none')}</small>` : html`<small>${q.mine.p ? '' : t('yours') + ': ' + q.mine.text + ' · '}${secs(q.mine.ms)} s</small>`}</span>
       <span class=${'value ' + (q.mine?.p ? 'yes' : 'no')}>${q.mine?.p ? '+' + (q.mine.p + q.mine.b) : '0'}</span></li>`)}</ol>` : html`<p>${t('noReview')}</p>`}</section>
-    ${v.host ? html`<div class="bar"><button class="main" id="again" onClick=${() => send({ t: 'again' })}>${t('again')}</button></div>` : html`<p class="waitnext">${t('waitAgain', { name: nameOf(v.hostId) })}</p>`}
+    ${v.host ? html`<div class="bar"><button class=${'main' + (asked('again') ? ' sending' : '')} id="again" onClick=${() => send({ t: 'again' })}>${t('again')}</button></div>` : html`<p class="waitnext">${t('waitAgain', { name: nameOf(v.hostId) })}</p><${TakeOver} v=${v} />`}
     <button class="link" type="button" onClick=${leave}>${t('home')}</button></main>`;
 }
 
 /* ---------- which screen ---------- */
 
-function Screen() {
-  const v = S.view;
+function Screen({ v }) {
   if (!S.code) return html`<${Home} />`;
   if (!v) return html`<main class="page center mid"><p class="lead">${t('connecting')}</p></main>`;
   if (v.me == null) return html`<${Profile} v=${v} />`;
   if (v.phase === 'lobby') return html`<${Lobby} v=${v} />`;
   if (v.phase === 'final') return html`<${Final} v=${v} />`;
+  if (v.phase === 'paused') return html`<${Paused} v=${v} />`;
   if (v.phase === 'choice') return html`<${Choice} v=${v} />`;
   if (v.phase === 'ready' && (v.in || v.settings.mode === 'all')) return html`<${Ready} v=${v} />`;
   if (!v.in) return html`<${Aside} v=${v} />`;
@@ -422,17 +516,30 @@ function Screen() {
 }
 
 function App() {
-  const v = S.view, playing = v?.me != null && !['lobby', 'final'].includes(v.phase);
-  return html`<header class="top">${S.code ? html`<span class="mark">Quiz me up</span><span class="room">${t('room')} <b>${S.code}</b></span>` : html`<span></span>`}<${Lang} /></header>
+  const v = S.code ? current() : null, playing = v?.me != null && !['lobby', 'final'].includes(v.phase);
+  const pause = playing && v.host && v.phase !== 'paused';
+  return html`<header class="top">${!S.code ? html`<span></span>` : html`${pause ? html`<button type="button" class=${'second pausebtn' + (asked('pause') ? ' sending' : '')} id="pause" onClick=${() => send({ t: 'pause' })}>
+      <svg viewBox="0 0 12 12" width="14" height="14" aria-hidden="true"><path d="M2 1h3v10H2zm5 0h3v10H7z" /></svg>${t('pause')}</button>` : html`<span class="mark">Quiz me up</span>`}
+      <span class="room">${t('room')} <b>${S.code}</b></span>`}<${Lang} /></header>
     ${window.QMU_PREVIEW && html`<p class="preview">${t('preview')}</p>`}
     ${S.code && v && !S.up && html`<p class="offline" role="alert">${t('reconnecting')}</p>`}
-    <${Screen} />${playing && v.host && html`<${EndQuiz} />`}`;
+    ${S.notice && html`<p class="offline" role="status">${S.notice}</p>`}
+    ${S.error && playing && v.phase !== 'paused' && html`<p class="offline" role="alert">${t(S.error)}</p>`}
+    <${Screen} v=${v} />${v?.me != null && v.host && html`<${HostTools} v=${v} playing=${playing} key=${v.hostId + v.phase} />`}`;
 }
 
-const root = document.getElementById('app');
+let root = document.getElementById('app');
 function draw() {
   document.documentElement.lang = S.lang;
-  if (draw.on) render(html`<${App} />`, root);
+  if (!draw.on) return;
+  // The page asks browsers not to translate it. If one does it anyway, it has swapped our text for its
+  // own <font> tags, and drawing over those would show everything twice: start from an empty page instead.
+  if (root.querySelector('font')) {
+    const clean = Object.assign(document.createElement('div'), { id: 'app' });
+    try { render(null, root); } catch { /* its nodes were moved */ }
+    root.replaceWith(clean); root = clean;
+  }
+  render(html`<${App} />`, root);
 }
 
 // The animals are one drawing sheet, placed in the page so every icon can point into it.
